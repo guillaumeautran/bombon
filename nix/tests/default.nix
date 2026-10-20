@@ -178,7 +178,30 @@ let
       ln -s $sbom $out
     '';
 
+  gitMetadata =
+    pkgs.runCommand "git-metadata-validation"
+      {
+        nativeBuildInputs = [ pkgs.jq ];
+      }
+      ''
+        jq -e '
+          any(
+            .components[];
+            .name == "mailcap"
+            and .version != ""
+            and (.description | type == "string" and length > 0)
+            and (.licenses | length > 0)
+            and (.purl | startswith("pkg:nix/mailcap@"))
+            and any(.externalReferences[]?; .type == "website")
+          )
+        ' "${buildBom pkgs.git { }}" > /dev/null
+        touch "$out"
+      '';
+
   genAttrsFromDrvs =
     drvs: f: builtins.listToAttrs (map (d: pkgs.lib.nameValuePair d.name (f d.drv d.options)) drvs);
 in
 genAttrsFromDrvs testDerivations buildBomAndValidate
+// {
+  git-metadata = gitMetadata;
+}

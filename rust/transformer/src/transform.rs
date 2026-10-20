@@ -48,6 +48,7 @@ pub fn transform(
         .0
         .clone()
         .into_values()
+        .filter(|derivation| !derivation.metadata_only)
         .filter(|derivation| !runtime_input.paths.contains(&derivation.path))
         .unique_by(|d| d.name.clone().unwrap_or(d.path.clone()));
 
@@ -81,6 +82,9 @@ pub fn transform(
     // derivations, preserving the (language-level) dependency edges those SBOMs declare.
     let mut vendored_dependencies = VendoredDependencies::new();
     for derivation in buildtime_input.0.values() {
+        if derivation.metadata_only {
+            continue;
+        }
         if let Some(sbom_path) = &derivation.vendored_sbom {
             vendored_dependencies
                 .extend(components.extend_from_directory(sbom_path, &derivation.path)?);

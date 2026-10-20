@@ -17,7 +17,9 @@ impl BuildtimeInput {
             .with_context(|| format!("Failed to parse buildtime input at {}", path.display()))?;
         let mut m = BTreeMap::new();
         for derivation in buildtime_input_json {
-            m.insert(derivation.path.clone(), derivation);
+            if !derivation.metadata_only || !m.contains_key(&derivation.path) {
+                m.insert(derivation.path.clone(), derivation);
+            }
         }
         Ok(Self(m))
     }

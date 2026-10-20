@@ -1,4 +1,5 @@
 {
+  pkgs,
   lib,
   writeText,
   runCommand,
@@ -19,20 +20,122 @@ let
   # Returns a list of all dependencies.
   drvDeps =
     drv:
-    lib.mapAttrsToList (
-      _k: v:
+    lib.concatMap (
+      v:
       if lib.isDerivation v then
-        (drvOutputs v)
+        drvOutputs v
       else if lib.isList v then
         lib.concatMap drvOutputs (lib.filter lib.isDerivation v)
       else
         [ ]
-    ) drv.drvAttrs;
+    ) (builtins.attrValues drv.drvAttrs);
 
   wrap = drv: {
     key = drv.outPath;
     inherit drv;
   };
+
+  contextReferences =
+    value:
+    if builtins.isString value then
+      lib.mapAttrsToList (path: context: {
+        inherit path;
+        outputs = context.outputs or [ ];
+        allOutputs = context.allOutputs or false;
+      }) (builtins.getContext value)
+    else if lib.isList value then
+      lib.concatMap contextReferences value
+    else if builtins.isAttrs value && !(lib.isDerivation value) then
+      lib.concatMap contextReferences (builtins.attrValues value)
+    else
+      [ ];
+
+  contextDerivations =
+    drv:
+    let
+      # Contexts only carry a .drv path. Resolve a matching top-level package
+      # candidate, and reject it unless its drvPath matches exactly.
+      resolve =
+        reference:
+        let
+          storeName = builtins.match "[0-9a-z]{32}-(.*)\\.drv" (builtins.baseNameOf reference.path);
+          packageName = if storeName == null then null else (lib.parseDrvName (builtins.head storeName)).name;
+          packageNameParts = if packageName == null then [ ] else lib.splitString "-" packageName;
+          packageNamespace =
+            if packageNameParts == [ ] then
+              null
+            else
+              builtins.match "([a-zA-Z]+).*" (builtins.head packageNameParts);
+          namespaceNames =
+            if packageNamespace == null then
+              [ ]
+            else
+              lib.filter (
+                name: lib.hasSuffix "Packages" name && lib.hasPrefix (builtins.head packageNamespace) name
+              ) (builtins.attrNames pkgs);
+          suffixParts = lib.drop 1 packageNameParts;
+          nestedNames = lib.unique (
+            lib.concatMap (
+              index:
+              let
+                parts = lib.drop index suffixParts;
+              in
+              [
+                (lib.concatStringsSep "-" parts)
+                (lib.concatStrings parts)
+              ]
+            ) (lib.genList (index: index) (builtins.length suffixParts))
+          );
+          candidateAt =
+            attrs: name:
+            if !builtins.hasAttr name attrs then
+              null
+            else
+              let
+                value = builtins.tryEval (builtins.getAttr name attrs);
+                isDerivation =
+                  if value.success then
+                    builtins.tryEval (lib.isDerivation value.value)
+                  else
+                    {
+                      success = false;
+                      value = false;
+                    };
+              in
+              if isDerivation.success && isDerivation.value then value.value else null;
+          topLevelCandidates = if packageName == null then [ ] else [ (candidateAt pkgs packageName) ];
+          nestedCandidates = lib.concatMap (
+            namespace:
+            let
+              scopeResult = builtins.tryEval (builtins.getAttr namespace pkgs);
+            in
+            if !scopeResult.success then [ ] else map (name: candidateAt scopeResult.value name) nestedNames
+          ) namespaceNames;
+          candidateMatches =
+            candidate:
+            if candidate == null then
+              false
+            else
+              let
+                result = builtins.tryEval (candidate.drvPath == reference.path);
+              in
+              result.success && result.value;
+          candidate = lib.findFirst candidateMatches null (topLevelCandidates ++ nestedCandidates);
+          candidateFound = candidate != null;
+          outputs =
+            if !candidateFound then
+              [ ]
+            else if reference.allOutputs || reference.outputs == [ ] then
+              candidate.outputs
+            else
+              reference.outputs;
+        in
+        if !candidateFound then
+          [ ]
+        else
+          map (output: candidate.${output}) (lib.filter (output: builtins.hasAttr output candidate) outputs);
+    in
+    lib.concatMap resolve (lib.concatMap contextReferences (builtins.attrValues drv.drvAttrs));
 
   # Walk through the whole DAG of dependencies, using the `outPath` as an
   # index for the elements.
@@ -48,8 +151,20 @@ let
     drv0:
     builtins.genericClosure {
       startSet = map wrap (drvOutputs drv0);
-      operator = item: map wrap (lib.concatLists (drvDeps item.drv));
+      operator = item: map wrap (drvDeps item.drv);
     };
+
+  metadataDerivations =
+    drv0:
+    let
+      allDerivations = buildtimeDerivations drv0;
+      derivationsWithContext = builtins.genericClosure {
+        startSet = allDerivations;
+        operator = item: map wrap (contextDerivations item.drv);
+      };
+      buildtimePaths = map (item: item.key) allDerivations;
+    in
+    builtins.filter (item: !(builtins.elem item.key buildtimePaths)) derivationsWithContext;
 
   # Like lib.getAttrs but omit attrs that do not exist.
   optionalGetAttrs =
@@ -60,7 +175,7 @@ let
   # Also renames outPath so that builtins.toJSON actually emits JSON and not
   # only the nix store path.
   fields =
-    drv:
+    metadataOnly: drv:
     let
       # A derivation whose `meta.license` is a hand-rolled attrset or a plain string
       # does not carry `licenseType`, so `lib.licenses.toSPDX` throws
@@ -89,9 +204,7 @@ let
     ] drv)
     // {
       path = drv.outPath;
-      patches = lib.flatten (drv.patches or [ ]);
-      # The store paths of this derivation's direct build-time dependencies, so the transformer can emit build-time `dependsOn` edges.
-      buildReferences = lib.unique (map (o: o.outPath) (lib.concatLists (drvDeps drv)));
+      inherit metadataOnly;
     }
     // lib.optionalAttrs (drv ? src && drv.src ? urls) {
       src = {
@@ -101,7 +214,12 @@ let
         hash = drv.src.outputHash;
       };
     }
-    // lib.optionalAttrs (drv ? bombonVendoredSbom) {
+    // lib.optionalAttrs (!metadataOnly) {
+      patches = lib.flatten (drv.patches or [ ]);
+      # The store paths of this derivation's direct build-time dependencies, so the transformer can emit build-time `dependsOn` edges.
+      buildReferences = lib.unique (map (o: o.outPath) (drvDeps drv));
+    }
+    // lib.optionalAttrs (!metadataOnly && drv ? bombonVendoredSbom) {
       vendoredSbom = drv.bombonVendoredSbom.outPath;
     }
     // lib.optionalAttrs (drv ? meta) {
@@ -118,7 +236,11 @@ let
 
   allBuildtimeDerivations = lib.flatten (map buildtimeDerivations allDrvs);
 
-  allFields = map (item: fields item.drv) allBuildtimeDerivations;
+  allMetadataDerivations = lib.concatMap metadataDerivations allDrvs;
+
+  allFields =
+    map (item: fields false item.drv) allBuildtimeDerivations
+    ++ map (item: fields true item.drv) allMetadataDerivations;
 
   # The transformer reads only the patches and vendored SBOMs. The other store
   # paths are just names to it, and with their context building the SBOM
@@ -128,7 +250,7 @@ let
   );
 
   readPaths = lib.concatMap (
-    f: f.patches ++ lib.optional (f ? vendoredSbom) f.vendoredSbom
+    f: (f.patches or [ ]) ++ lib.optional (f ? vendoredSbom) f.vendoredSbom
   ) allFields;
 
 in

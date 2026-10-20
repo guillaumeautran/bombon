@@ -12,7 +12,10 @@ pub struct Derivation {
     pub output_hash: Option<String>,
     pub src: Option<Src>,
     pub vendored_sbom: Option<String>,
+    #[serde(default)]
     pub patches: Vec<String>,
+    #[serde(default)]
+    pub metadata_only: bool,
     #[serde(default)]
     pub build_references: Vec<String>,
 }

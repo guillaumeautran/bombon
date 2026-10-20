@@ -5,7 +5,7 @@ pkgs.lib.makeScope pkgs.newScope (self: {
   # It's useful to have these exposed for debugging. However, they are not a
   # public interface.
   __internal = {
-    buildtimeDependencies = self.callPackage ./nix/buildtime-dependencies.nix { };
+    buildtimeDependencies = self.callPackage ./nix/buildtime-dependencies.nix { inherit pkgs; };
     runtimeDependencies = self.callPackage ./nix/runtime-dependencies.nix { };
     transformerWithoutSbom = self.callPackage ./nix/packages/transformer.nix { };
   };
